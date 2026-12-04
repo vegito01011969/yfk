@@ -89,11 +89,77 @@ def capabilities(runner: Commands) -> dict:
     filters, _ = runner.run(["ffmpeg", "-hide_banner", "-filters"])
     encoders, _ = runner.run(["ffmpeg", "-hide_banner", "-encoders"])
     version, _ = runner.run(["ffmpeg", "-version"])
+    names = sorted({p[1] for line in filters.splitlines() if len(p := line.split()) > 2})
+    options = {}
+    for name in ("adynamicequalizer", "haas", "afir"):
+        if name in names:
+            stdout, stderr = runner.run(["ffmpeg", "-hide_banner", "-h", f"filter={name}"])
+            options[name] = parse_filter_options(stdout + stderr)
     return {
-        "filters": sorted({p[1] for line in filters.splitlines() if len(p := line.split()) > 2}),
+        "filters": names,
         "encoders": sorted({p[1] for line in encoders.splitlines() if len(p := line.split()) > 2}),
         "version": version.splitlines()[0],
+        "filter_options": options,
     }
+
+
+def parse_filter_options(help_text: str) -> dict:
+    options: dict = {}
+    current = None
+    for line in help_text.splitlines():
+        header = re.match(r"\s{2,}(\w+)\s+<([^>]+)>\s+\S+\s+(.*)", line)
+        if header:
+            name, kind, description = header.groups()
+            current = {"type": kind, "choices": {}}
+            limits = re.search(r"\(from (\S+) to (\S+)\)", description)
+            if limits:
+                try:
+                    current["min"], current["max"] = map(float, limits.groups())
+                except ValueError:
+                    pass
+            options[name] = current
+        elif current is not None:
+            choice = re.match(r"\s{4,}(\w+)\s+(-?\d+)\s+", line)
+            if choice:
+                current["choices"][choice[1]] = int(choice[2])
+    return options
+
+
+def compatible_filter(
+    caps: dict, name: str, requested: dict, *, optional: tuple[str, ...] = (),
+    alternatives: dict | None = None,
+) -> tuple[str, list[str]]:
+    catalog = caps.get("filter_options", {}).get(name, {})
+    if not catalog:
+        raise ValueError(f"Cannot establish supported options for {name}")
+    values = []
+    notes = []
+    for key, requested_value in requested.items():
+        if key not in catalog:
+            if key in optional:
+                notes.append(f"Omitted unsupported {name}.{key}")
+                continue
+            raise ValueError(f"Required option {name}.{key} is unavailable")
+        spec = catalog[key]
+        value = requested_value
+        choices = spec["choices"]
+        if isinstance(value, str) and choices:
+            candidates = (alternatives or {}).get(key, [value])
+            value = next((candidate for candidate in candidates if candidate in choices), None)
+            if value is None:
+                if key in optional:
+                    notes.append(f"Omitted unsupported {name}.{key}={requested_value}")
+                    continue
+                raise ValueError(f"No compatible value for {name}.{key}={requested_value}")
+            if value != requested_value:
+                notes.append(f"Adapted {name}.{key}: {requested_value} -> {value}")
+        elif isinstance(value, str):
+            raise ValueError(f"Cannot verify enumerated value {name}.{key}={value}")
+        if isinstance(value, (int, float)):
+            if value < spec.get("min", -math.inf) or value > spec.get("max", math.inf):
+                raise ValueError(f"Value outside supported range: {name}.{key}={value}")
+        values.append(f"{key}={value}")
+    return name + "=" + ":".join(values), notes
 
 
 def operation(
@@ -174,9 +240,9 @@ def make_manifest(core: Any, info: Any, seed: int, level: int, caps: dict) -> tu
             operation("audio_phase_stereo", "audio", audio=(
                 f"allpass=f={plan.audio_allpass_frequency_hz}:width_type=q:width=1,"
                 "aphaseshift=shift=0.02:order=4,extrastereo=m=1.02:c=0,"
-                "crossfeed=strength=0.1:range=0.3,"
-                "haas=left_delay=1:right_delay=1.5:side_gain=0.01"
-            ), effects=["allpass", "phase_shift", "stereo_width", "crossfeed", "haas"]),
+                "crossfeed=strength=0.1:range=0.3"
+            ), effects=["allpass", "phase_shift", "stereo_width", "crossfeed"]),
+            operation("haas", "audio", audio="haas=left_delay=1:right_delay=1.5:side_gain=0.02"),
             operation("audio_modulation", "audio", audio=(
                 "aphaser=in_gain=0.95:out_gain=0.98:delay=0.5:decay=0.03:speed=0.15,"
                 "flanger=delay=0.1:depth=0.1:width=10:speed=0.1,"
@@ -246,6 +312,33 @@ def make_manifest(core: Any, info: Any, seed: int, level: int, caps: dict) -> tu
             operation("audio_opus_generation", "encoding", encoder="libopus"),
         ])
     ops.append(operation("delivery", "delivery", encoder="libx264"))
+    for op in ops:
+        try:
+            if op["id"] == "dynamic_eq":
+                # Older builds use 'cut' for cutting above a manual detection threshold.
+                threshold = 10 ** (plan.audio_compressor_threshold_db / 20.0)
+                expression, notes = compatible_filter(caps, "adynamicequalizer", {
+                    "threshold": threshold, "dfrequency": 1800, "dqfactor": 1.6,
+                    "tfrequency": 1800, "tqfactor": 1.2, "attack": 50, "release": 180,
+                    "ratio": 1.2, "range": 1.5, "mode": "cutabove", "auto": "adaptive",
+                }, optional=("auto",), alternatives={"mode": ["cutabove", "cut"]})
+                op.update(audio=expression, compatibility_adjustments=notes)
+            elif op["id"] == "haas":
+                expression, notes = compatible_filter(caps, "haas", {
+                    "left_delay": 1, "right_delay": 1.5, "side_gain": 0.02,
+                })
+                op.update(audio=expression, compatibility_adjustments=notes)
+            elif op["id"] == "room":
+                expression, notes = compatible_filter(caps, "afir", {
+                    "dry": 1, "wet": 1, "irfmt": "mono", "precision": "float",
+                }, optional=("precision",))
+                op.update(
+                    graph=op["graph"].replace(
+                        "afir=dry=1:wet=1:irfmt=mono:precision=float", expression,
+                    ), compatibility_adjustments=notes,
+                )
+        except ValueError as exc:
+            op.update(status="unsupported", reason=str(exc))
     return ops, asdict(plan)
 
 

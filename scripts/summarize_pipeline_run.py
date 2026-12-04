@@ -56,7 +56,11 @@ def main() -> None:
         trend_metadata.get("primary_search_query") or trend.get("title") or "unknown"
     )
     analyzed_count = _count(context.get("analyzed_videos"))
-    render_path = publish.get("video_path") or context.get("final_video_path") or "none"
+    render_path = (
+        (publish.get("metadata") or {}).get("render_path")
+        or (context.get("render") or {}).get("path")
+        or publish.get("video_path") or context.get("final_video_path") or "none"
+    )
 
     lines = [
         f"## {label}",

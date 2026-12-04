@@ -27,6 +27,18 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -e ".[dev]"
 
+      - name: Set up pipeline FFmpeg for compatibility tests
+        timeout-minutes: 8
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            python -m pip install "static-ffmpeg==2.13"
+            python scripts/setup_static_ffmpeg.py | tee /tmp/static_ffmpeg_setup.log
+            FFMPEG_BIN_DIR="$(grep '^bin_dir=' /tmp/static_ffmpeg_setup.log | cut -d= -f2-)"
+            export PATH="$FFMPEG_BIN_DIR:$PATH"
+          fi
+          ffmpeg -version | head -n 1
+          command -v ffprobe
+
       - name: Run tests
         run: pytest -q
 
