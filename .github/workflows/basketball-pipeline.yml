@@ -18,7 +18,7 @@ concurrency:
 jobs:
   pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     permissions:
       contents: read
       actions: write
@@ -40,15 +40,15 @@ jobs:
       FAIL_ON_NO_SOURCE_DOWNLOADS: "false"
       YOUTUBE_FOCUSED_SEARCH_QUERY_COUNT: "4"
       PIPELINE_UPLOAD_ATTEMPTS: "3"
-      PIPELINE_ATTEMPT_TIMEOUT_SECONDS: "900"
+      PIPELINE_ATTEMPT_TIMEOUT_SECONDS: "7200"
       PIPELINE_REQUIRE_UPLOAD: "true"
       ENABLE_YOUTUBE_UPLOAD: "true"
       YOUTUBE_UPLOAD_PRIVACY_STATUS: "public"
       YOUTUBE_UPLOAD_NOTIFY_SUBSCRIBERS: "false"
       YOUTUBE_UPLOAD_CATEGORY_ID: "22"
       RENDER_COMMAND_TIMEOUT_SECONDS: "300"
-      PROVENANCE_TRANSFORM_TIMEOUT_SECONDS: "300"
-      PROVENANCE_TRANSFORM_FAIL_OPEN: "true"
+      PROVENANCE_OPERATION_TIMEOUT_SECONDS: "300"
+      PROVENANCE_TRANSFORM_FAIL_OPEN: "false"
       PROVENANCE_TRANSFORM_LEVEL: "2"
       YOUTUBE_UPLOAD_EXPECTED_CHANNEL_ID: ${{ secrets.BASKETBALL_YOUTUBE_CHANNEL_ID }}
       YOUTUBE_VIDEO_MADE_FOR_KIDS: "false"
@@ -180,6 +180,7 @@ jobs:
         run: viral-pipeline auth-youtube-upload
 
       - name: Run basketball pipeline
+        timeout-minutes: 150
         run: python scripts/run_pipeline_until_upload.py
 
       - name: Summarize basketball pipeline run

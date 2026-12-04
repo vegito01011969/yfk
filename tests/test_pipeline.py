@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
+import shutil
 import subprocess
 import sys
 import tomllib
 import zipfile
+from dataclasses import replace
 from importlib import util
 from pathlib import Path
 
@@ -259,6 +262,12 @@ def test_provenance_transform_passes_configured_level(tmp_path: Path, monkeypatc
         commands.append(command)
         output = Path(command[command.index("--output") + 1])
         output.write_text("transformed-media", encoding="utf-8")
+        output.with_suffix(".mp4.debug.json").write_text(json.dumps({
+            "status": "completed", "meaningful_visual": True,
+            "meaningful_audio": True, "input_info": {"has_audio": True},
+        }))
+        assert kwargs.get("timeout") is None
+        assert "--operation-timeout" in command
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr("viral_pipeline.stages.subprocess.run", fake_run)
@@ -282,6 +291,8 @@ def test_robustness_transform_level_six_uses_complex_audio_graph() -> None:
         audio_codec="aac",
     )
     plan = transform.build_plan(info, seed=12345, attempt=0, stress_level=6)
+    # Exercise the optional frequency-shift path independently of random sampling order.
+    plan = replace(plan, audio_frequency_shift_enabled=True)
     graph = transform.audio_filter_graph(plan, duration_seconds=info.duration)
 
     assert plan.audio_harmonic_layers
@@ -305,6 +316,110 @@ def test_robustness_transform_level_six_uses_complex_audio_graph() -> None:
     assert "achop0" in graph
     assert "aharm0" in graph
     assert "amix=inputs=" in graph
+
+
+def test_level_two_audio_parameters_match_gentle_profile(monkeypatch):
+    transform = load_robustness_transform_script()
+    monkeypatch.setattr(transform, "supports_audio_filter", lambda name: True)
+    for rate in (44100, 48000):
+        for seed in range(12):
+            info = transform.VideoInfo(
+                duration=3, width=320, height=240, fps=30, has_audio=True,
+                video_codec="h264", audio_codec="aac", audio_sample_rate=rate,
+                audio_bitrate=128000, audio_mean_db=-24.0,
+            )
+            plan = transform.build_plan(info, seed=seed, attempt=0, stress_level=2)
+            assert plan.audio_sample_rate == (48000 if rate == 44100 else 44100)
+            assert plan.audio_pitch_factor == 1.0
+            assert 2.999 <= abs(1200 * math.log2(plan.audio_rubberband_pitch)) <= 5.001
+            assert 0.00499 <= abs(plan.audio_rubberband_tempo - 1) <= 0.01501
+            assert 3 <= len(plan.audio_spectral_eq_bands) <= 5
+            for band in plan.audio_spectral_eq_bands:
+                assert band["width_type"] == "q"
+                assert 1 <= band["width"] <= 2
+                assert 1.5 <= abs(band["gain_db"]) <= 3
+            assert any(200 <= b["frequency_hz"] <= 500 for b in plan.audio_spectral_eq_bands)
+            assert any(1000 <= b["frequency_hz"] <= 3000 for b in plan.audio_spectral_eq_bands)
+            assert any(5000 <= b["frequency_hz"] <= 8000 for b in plan.audio_spectral_eq_bands)
+            assert 100 <= plan.audio_allpass_frequency_hz <= 1000
+            assert plan.audio_compressor_threshold_db == -27.0
+            assert 1.2 <= plan.audio_compressor_ratio <= 1.5
+            assert 50 <= plan.audio_compressor_attack_ms <= 100
+            assert 100 <= plan.audio_compressor_release_ms <= 300
+            assert -70 <= 20 * math.log10(plan.audio_noise_amplitude) <= -60
+            assert plan.audio_noise_color == "pink"
+            assert plan.audio_bitrate != "128k"
+            graph = transform.audio_filter(plan)
+            assert "formant=preserved" in graph
+            assert "allpass=f=" in graph
+
+
+def test_missing_rubberband_is_reported_and_does_not_break_tempo(monkeypatch):
+    transform = load_robustness_transform_script()
+    monkeypatch.setattr(transform, "supports_audio_filter", lambda name: False)
+    info = transform.VideoInfo(3, 320, 240, 30, True, "h264", "aac")
+    plan = transform.build_plan(info, seed=42, attempt=0, stress_level=2)
+    graph = transform.audio_filter(plan)
+    assert "rubberband=" not in graph
+    assert f"atempo={plan.speed:.8f}" in graph
+    assert any(op.get("status") == "pitch_skipped" for op in plan.operations)
+
+
+def test_silent_video_does_not_require_rubberband(monkeypatch):
+    transform = load_robustness_transform_script()
+
+    def unexpected_probe(name):
+        raise AssertionError("Audio filter detection should not run for silent video")
+
+    monkeypatch.setattr(transform, "supports_audio_filter", unexpected_probe)
+    info = transform.VideoInfo(3, 320, 240, 30, False, "h264", None)
+    plan = transform.build_plan(info, seed=42, attempt=0, stress_level=2)
+    assert not plan.audio_rubberband_enabled
+    assert plan.audio_rubberband_tempo == 1.0
+
+
+def test_inspect_video_reads_audio_format_and_level(tmp_path):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        import pytest
+
+        pytest.skip("FFmpeg inspection test requires ffmpeg and ffprobe")
+    transform = load_robustness_transform_script()
+    source = tmp_path / "source.mp4"
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=96x160:r=24:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1",
+        "-c:v", "libx264", "-c:a", "aac", "-b:a", "128k", "-shortest", str(source),
+    ], check=True, capture_output=True, timeout=30)
+    info = transform.inspect_video(source)
+    assert info.audio_sample_rate == 44100
+    assert info.audio_bitrate > 0
+    assert info.audio_mean_db is not None
+    plan = transform.build_plan(info, seed=42, attempt=0, stress_level=2)
+    assert plan.audio_sample_rate == 48000
+
+
+def test_gentle_audio_graph_encodes_with_ffmpeg(tmp_path):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        import pytest
+
+        pytest.skip("FFmpeg integration test requires ffmpeg and ffprobe")
+    transform = load_robustness_transform_script()
+    info = transform.VideoInfo(2, 320, 240, 30, True, "h264", "aac", 48000, 128000)
+    plan = transform.build_plan(info, seed=42, attempt=0, stress_level=2)
+    output = tmp_path / "gentle.m4a"
+    command = [
+        "ffmpeg", "-hide_banner", "-y", "-f", "lavfi", "-i",
+        "sine=frequency=440:sample_rate=48000:duration=2",
+        "-filter_complex", transform.audio_filter_graph(plan, 2),
+        "-map", "[aout]", "-c:a", "aac", "-b:a", plan.audio_bitrate,
+        "-ar", str(plan.audio_sample_rate), str(output),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    probe = transform.ffprobe_json(output)
+    assert int(probe["streams"][0]["sample_rate"]) == 44100
+    assert abs(float(probe["format"]["duration"]) - 2 / plan.speed) < 0.15
 
 
 def test_ytdlp_download_uses_configured_cookies_file(tmp_path: Path, monkeypatch) -> None:

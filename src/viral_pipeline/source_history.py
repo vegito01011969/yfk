@@ -16,7 +16,12 @@ class SourceHistory:
         videos = self._data().get("videos", {})
         if not isinstance(videos, dict):
             return set()
-        return {str(video_id) for video_id in videos}
+        return {
+            str(video_id)
+            for video_id, record in videos.items()
+            if isinstance(record, dict)
+            and (record.get("legacy_excluded") or record.get("publication"))
+        }
 
     def query_stats(self, query: str, language: str | None = None) -> dict[str, Any]:
         queries = self._data().get("queries", {})
@@ -45,6 +50,31 @@ class SourceHistory:
         payload["last_used_at"] = utc_now().isoformat()
         payload["query"] = query
         payload["language"] = language
+        self._write(data)
+
+    def mark_videos_published(
+        self,
+        source_ids: list[str],
+        *,
+        run_id: str,
+        upload_id: str,
+        published_at: str,
+    ) -> None:
+        data = self._data()
+        videos = data.setdefault("videos", {})
+        if not isinstance(videos, dict):
+            videos = {}
+            data["videos"] = videos
+        for source_id in set(source_ids):
+            record = videos.setdefault(source_id, {})
+            if not isinstance(record, dict):
+                record = {}
+                videos[source_id] = record
+            record.setdefault("publication", {
+                "run_id": run_id,
+                "upload_id": upload_id,
+                "published_at": published_at,
+            })
         self._write(data)
 
     def mark_videos_seen(
@@ -82,12 +112,23 @@ class SourceHistory:
 
     def _data(self) -> dict[str, Any]:
         if not self.path.exists():
-            return {"videos": {}, "queries": {}}
+            return {"version": 2, "videos": {}, "queries": {}}
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
-            return {"videos": {}, "queries": {}}
-        return payload if isinstance(payload, dict) else {"videos": {}, "queries": {}}
+            return {"version": 2, "videos": {}, "queries": {}}
+        if not isinstance(payload, dict):
+            return {"version": 2, "videos": {}, "queries": {}}
+        if payload.get("version") != 2:
+            videos = payload.get("videos", {})
+            if isinstance(videos, dict):
+                for video_id, record in list(videos.items()):
+                    if not isinstance(record, dict):
+                        record = {}
+                        videos[video_id] = record
+                    record["legacy_excluded"] = True
+            payload["version"] = 2
+        return payload
 
     def _write(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

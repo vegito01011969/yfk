@@ -407,8 +407,9 @@ class Settings(BaseSettings):
     render_mode: str = "plain_compilation"
     render_command_timeout_seconds: int = 300
     apply_provenance_transform: bool = True
-    provenance_transform_timeout_seconds: int = 600
-    provenance_transform_fail_open: bool = True
+    provenance_transform_timeout_seconds: int | None = None  # Legacy setting; no total budget.
+    provenance_operation_timeout_seconds: int = Field(default=300, gt=0)
+    provenance_transform_fail_open: bool = False
     provenance_transform_level: int | None = None
     provenance_transform_script: Path = Field(
         default=Path("provenance_robustness_tool/transform.py")

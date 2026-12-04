@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -345,6 +346,39 @@ def _render_final_video(context: PipelineContext, settings: Settings, render_dir
     ]
     if not media_clips:
         raise ValueError("No rendered clip files available for assembly")
+    context.metadata["render_source_video_ids"] = sorted({clip.video_id for clip in media_clips})
+    assembly_path = render_dir / "assembly_sources.json"
+    assembly = {"clip_ids": [clip.id for clip in media_clips],
+                "source_video_ids": context.metadata["render_source_video_ids"]}
+    assembly["render_identity"] = {
+        "version": 1,
+        **settings.model_dump(include={
+            "render_width", "render_height", "render_fps", "render_mode",
+            "render_intro_seconds", "render_outro_seconds", "content_label",
+            "max_clip_seconds", "enable_voiceover",
+        }),
+        "voiceover": None,
+    }
+    if (
+        context.voiceover
+        and settings.render_mode != "numbered_compilation"
+        and context.voiceover.path.suffix.lower() in {".mp3", ".wav", ".m4a", ".aiff"}
+    ):
+        with context.voiceover.path.open("rb") as stream:
+            assembly["render_identity"]["voiceover"] = {
+                "path": str(context.voiceover.path.resolve()),
+                "hash": hashlib.file_digest(stream, "sha256").hexdigest(),
+            }
+    assembly["clip_hashes"] = []
+    for clip in media_clips:
+        with clip.path.open("rb") as stream:
+            assembly["clip_hashes"].append(hashlib.file_digest(stream, "sha256").hexdigest())
+    previous_render = render_dir / "pre_provenance_final_video.mp4"
+    if settings.apply_provenance_transform and previous_render.exists() and assembly_path.exists():
+        if json.loads(assembly_path.read_text()) != assembly:
+            raise ValueError("Assembly inputs changed; start a new run for a new transform")
+        return _apply_provenance_transform_if_enabled(previous_render, settings, render_dir)
+    assembly_path.write_text(json.dumps(assembly), encoding="utf-8")
 
     if settings.render_mode == "numbered_compilation":
         rendered_path = _render_numbered_compilation(context, settings, render_dir, media_clips)
@@ -418,15 +452,19 @@ def _apply_provenance_transform_if_enabled(
             str(source_path),
             "--output",
             str(transformed_path),
+            "--checkpoint-dir",
+            str(render_dir / "transform_checkpoints"),
+            "--operation-timeout",
+            str(settings.provenance_operation_timeout_seconds),
         ]
         if settings.provenance_transform_level is not None:
             command.extend(["--level", str(settings.provenance_transform_level)])
         subprocess.run(
             command,
             check=True,
-            capture_output=True,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=settings.provenance_transform_timeout_seconds,
+            timeout=None,
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         debug_path = transformed_path.with_suffix(transformed_path.suffix + ".debug.json")
@@ -455,6 +493,11 @@ def _apply_provenance_transform_if_enabled(
         raise RuntimeError(
             f"Provenance transform failed for {source_path}. {details}"
         ) from exc
+    report = json.loads(transformed_path.with_suffix(".mp4.debug.json").read_text())
+    if report.get("status") != "completed" or not report.get("meaningful_visual"):
+        raise RuntimeError("Robustness processing did not complete required validation")
+    if report.get("input_info", {}).get("has_audio") and not report.get("meaningful_audio"):
+        raise RuntimeError("Robustness audio processing did not complete required validation")
     return transformed_path
 
 
@@ -1253,7 +1296,12 @@ class AssembleVideoStage(PipelineStage):
                 metadata={
                     "render_mode": self.settings.render_mode,
                     "clip_count": len(context.selected_clips),
-                    "provenance_transform_applied": self.settings.apply_provenance_transform,
+                    "source_video_ids": context.metadata.get("render_source_video_ids", []),
+                    "provenance_transform_applied": (
+                        self.settings.apply_provenance_transform
+                        and json.loads((render_dir / "final_video.mp4.debug.json").read_text())
+                        .get("status") == "completed"
+                    ),
                     "pre_provenance_render_path": str(
                         render_dir / "pre_provenance_final_video.mp4"
                     )
@@ -1391,6 +1439,24 @@ class PreparePublishStage(PipelineStage):
 class UploadYouTubeStage(PipelineStage):
     name = StageName.UPLOAD_YOUTUBE
 
+    def _record_publication(self, context: PipelineContext) -> None:
+        upload = context.youtube_upload
+        if upload is None or upload.status != "uploaded" or not upload.video_id:
+            return
+        source_ids = upload.metadata.get("source_video_ids")
+        if source_ids is None and context.render:
+            source_ids = context.render.metadata.get("source_video_ids")
+        if source_ids is None:
+            source_ids = sorted({clip.video_id for clip in context.selected_clips})
+        if not source_ids:
+            return
+        SourceHistory(self.settings.source_history_path).mark_videos_published(
+            source_ids,
+            run_id=context.run_id,
+            upload_id=upload.video_id,
+            published_at=str(upload.metadata.get("uploaded_at") or datetime.now(UTC).isoformat()),
+        )
+
     def run(self, context: PipelineContext) -> PipelineContext:
         upload_dir = context.workdir / "upload"
         upload_dir.mkdir(parents=True, exist_ok=True)
@@ -1415,6 +1481,7 @@ class UploadYouTubeStage(PipelineStage):
                 context.youtube_upload.model_dump_json(indent=2),
                 encoding="utf-8",
             )
+            self._record_publication(context)
             return context
 
         if not self.settings.enable_youtube_upload:
@@ -1464,6 +1531,21 @@ class UploadYouTubeStage(PipelineStage):
             return context
         if not render_path.exists():
             raise FileNotFoundError(f"Upload render path not found: {render_path}")
+        if self.settings.apply_provenance_transform:
+            report_path = render_path.with_suffix(render_path.suffix + ".debug.json")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            with render_path.open("rb") as stream:
+                output_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+            if (
+                report.get("status") != "completed"
+                or not report.get("meaningful_visual")
+                or (report.get("input_info", {}).get("has_audio")
+                    and not report.get("meaningful_audio"))
+                or report.get("output_hash") != output_hash
+            ):
+                raise RuntimeError(
+                    "Upload blocked: robustness validation missing, failed, or stale"
+                )
 
         youtube = _authenticated_youtube_service(self.settings)
         _validate_expected_upload_channel(youtube, self.settings)
@@ -1490,6 +1572,8 @@ class UploadYouTubeStage(PipelineStage):
             notify_subscribers=self.settings.youtube_upload_notify_subscribers,
         )
         video_id = response.get("id")
+        if not video_id:
+            raise RuntimeError("YouTube upload response did not contain a video ID")
         context.youtube_upload = YouTubeUploadResult(
             path=result_path,
             video_id=str(video_id) if video_id else None,
@@ -1501,12 +1585,17 @@ class UploadYouTubeStage(PipelineStage):
                 "response": response,
                 "request_body": body,
                 "render_path": str(render_path),
+                "source_video_ids": (
+                    context.render.metadata.get("source_video_ids")
+                    if context.render else None
+                ),
             },
         )
         result_path.write_text(
             context.youtube_upload.model_dump_json(indent=2),
             encoding="utf-8",
         )
+        self._record_publication(context)
         return context
 
 

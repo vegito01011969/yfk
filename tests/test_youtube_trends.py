@@ -992,6 +992,22 @@ def test_youtube_short_search_filters_seen_video_ids(tmp_path) -> None:
     )
     provider = YouTubeDataProvider(settings.youtube_api_key, settings)
     provider.client = FakeShortsClient()  # type: ignore[assignment]
+    unused_downloads = provider.search_compilations(
+        trend=Trend(
+            id="trend-1", title="funny kids shorts", source="test",
+            metadata={"source_language": "en"},
+        ),
+        limit=2,
+    )
+    assert "seen-1" in {video.id for video in unused_downloads}
+    SourceHistory(settings.source_history_path).mark_videos_published(
+        ["seen-1"],
+        run_id="previous-run",
+        upload_id="upload-1",
+        published_at="2026-12-04T00:00:00+00:00",
+    )
+    provider = YouTubeDataProvider(settings.youtube_api_key, settings)
+    provider.client = FakeShortsClient()  # type: ignore[assignment]
 
     videos = provider.search_compilations(
         trend=Trend(

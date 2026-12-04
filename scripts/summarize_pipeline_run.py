@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,21 @@ def main() -> None:
     ]
     if upload_reason:
         lines.append(f"- Upload skip reason: `{upload_reason}`")
+    transform_path = run_dir / "render" / "final_video.mp4.debug.json"
+    if transform_path.exists():
+        transform = _read_json(transform_path)
+        counts = Counter(item.get("status", "pending") for item in transform.get("operations", []))
+        lines.extend([
+            "", "### Robustness Processing",
+            f"- Status: `{transform.get('status', 'unknown')}`",
+            f"- Meaningful visual/audio: `{transform.get('meaningful_visual', False)}` / "
+            f"`{transform.get('meaningful_audio', False)}`",
+            f"- Operation results: `{dict(counts)}`",
+        ])
+        for item in transform.get("operations", []):
+            if item.get("status") != "applied":
+                lines.append(f"- `{item.get('id')}`: `{item.get('status')}` — "
+                             f"{str(item.get('reason') or 'Not yet attempted')[:240]}")
     if isinstance(download_summary, dict) and download_summary:
         lines.extend(
             [

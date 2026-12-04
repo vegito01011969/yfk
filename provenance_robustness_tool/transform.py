@@ -6,13 +6,14 @@ import hashlib
 import json
 import math
 import random
+import re
 import shutil
+import signal
 import subprocess
 import sys
-import tempfile
-import time
 import wave
 from dataclasses import asdict, dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,9 @@ class VideoInfo:
     has_audio: bool
     video_codec: str | None
     audio_codec: str | None
+    audio_sample_rate: int | None = None
+    audio_bitrate: int | None = None
+    audio_mean_db: float | None = None
 
 
 @dataclass(frozen=True)
@@ -105,6 +109,9 @@ class TransformPlan:
     audio_lowpass_hz: int
     audio_compressor_threshold_db: float
     audio_compressor_ratio: float
+    audio_compressor_attack_ms: float
+    audio_compressor_release_ms: float
+    audio_allpass_frequency_hz: int
     audio_eq_frequency_hz: int
     audio_eq_gain_db: float
     audio_eq2_frequency_hz: int
@@ -329,7 +336,8 @@ def ffprobe_json(path: Path) -> dict[str, Any]:
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate",
+            "format=duration:stream=index,codec_type,codec_name,width,height,"
+            "r_frame_rate,avg_frame_rate,sample_rate,bit_rate",
             "-of",
             "json",
             str(path),
@@ -365,6 +373,19 @@ def inspect_video(path: Path) -> VideoInfo:
     if duration <= 0:
         raise ValueError("Could not determine input duration")
     fps = parse_fps(video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate"))
+    mean_db = None
+    if audio_stream:
+        try:
+            levels = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-i", str(path), "-map", "0:a:0",
+                 "-af", "volumedetect", "-vn", "-sn", "-dn", "-f", "null", "-"],
+                capture_output=True, text=True, check=False, timeout=60,
+            )
+            match = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?) dB", levels.stderr)
+            if levels.returncode == 0 and match:
+                mean_db = float(match.group(1))
+        except subprocess.TimeoutExpired:
+            pass  # Use the conservative default compressor threshold if analysis stalls.
     return VideoInfo(
         duration=duration,
         width=int(video_stream["width"]),
@@ -373,6 +394,24 @@ def inspect_video(path: Path) -> VideoInfo:
         has_audio=audio_stream is not None,
         video_codec=video_stream.get("codec_name"),
         audio_codec=audio_stream.get("codec_name") if audio_stream else None,
+        audio_sample_rate=int(audio_stream.get("sample_rate") or 48000) if audio_stream else None,
+        audio_bitrate=int(audio_stream.get("bit_rate") or 0) if audio_stream else None,
+        audio_mean_db=mean_db,
+    )
+
+
+@cache
+def supports_audio_filter(name: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-filters"],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and any(
+        len(parts := line.split()) >= 2 and parts[1] == name
+        for line in result.stdout.splitlines()
     )
 
 
@@ -502,7 +541,7 @@ def build_plan(
                 ["libmp3lame", "libopus"],
             ]
         )
-    spectral_band_count = 1 if stress_level < 3 else rng.randint(3, 7)
+    spectral_band_count = 1 if stress_level < 2 else rng.randint(3, 5)
     if stress_level >= 5:
         spectral_band_count = rng.randint(6, 10)
     audio_spectral_eq_bands = [
@@ -518,6 +557,19 @@ def build_plan(
         }
         for _ in range(spectral_band_count)
     ]
+    if stress_level == 2:
+        # Cover all three frequency regions, using Q rather than octave widths.
+        audio_spectral_eq_bands = [
+            {
+                "frequency_hz": rng.randint(*region),
+                "width_type": "q",
+                "width": rng.uniform(1.0, 2.0),
+                "gain_db": rng.choice([-1, 1]) * rng.uniform(1.5, 3.0),
+            }
+            for region in ([(200, 500), (1000, 3000), (5000, 8000)]
+                           + [rng.choice([(200, 500), (1000, 3000), (5000, 8000)])
+                              for _ in range(spectral_band_count - 3)])
+        ]
     audio_generated_layers: list[dict[str, Any]] = []
     if stress_level >= 3:
         layer_count = rng.randint(1, 2)
@@ -837,11 +889,7 @@ def build_plan(
         )
     audio_pitch_span = 0.0 if stress_level < 2 else 0.006 + stress_level * 0.0028
     audio_pitch_factor = rng.uniform(1.0 - audio_pitch_span, 1.0 + audio_pitch_span)
-    audio_sample_rate = rng.choice(
-        [44100, 48000]
-        if stress_level < 3
-        else [24000, 32000, 44100, 48000, 48000, 88200, 96000]
-    )
+    audio_sample_rate = 48000 if info.audio_sample_rate == 44100 else 44100
     audio_echo_delay_ms = 0
     audio_echo_decay = 0.0
     if stress_level >= 4:
@@ -851,7 +899,7 @@ def build_plan(
     audio_hum_amplitude = 0.0
     audio_tone_amplitude = 0.0
     if stress_level >= 2:
-        audio_noise_amplitude = rng.uniform(0.00065, 0.0025)
+        audio_noise_amplitude = 10 ** (rng.uniform(-70.0, -60.0) / 20.0)
         audio_hum_amplitude = rng.choice([0.0, rng.uniform(0.00025, 0.0012)])
         audio_tone_amplitude = rng.choice([0.0, 0.0, rng.uniform(0.0002, 0.0009)])
     if stress_level >= 4:
@@ -862,7 +910,24 @@ def build_plan(
     audio_haas_enabled = stress_level >= 3 and rng.random() < 0.72
     audio_crossfeed_enabled = stress_level >= 4 and rng.random() < 0.55
     audio_dynamic_eq_enabled = stress_level >= 4 and rng.random() < 0.78
-    audio_rubberband_enabled = stress_level >= 5 and rng.random() < 0.72
+    audio_rubberband_enabled = (
+        info.has_audio and stress_level >= 2 and supports_audio_filter("rubberband")
+    )
+    fine_pitch_cents = rng.choice([-1, 1]) * rng.uniform(3.0, 5.0)
+    micro_tempo = 1.0 + rng.choice([-1, 1]) * rng.uniform(0.005, 0.015)
+    if info.has_audio and stress_level >= 2:
+        audio_pitch_factor = 1.0  # Rubber Band replaces the non-formant-preserving pitch path.
+        speed *= micro_tempo  # Keep video duration aligned with the added audio tempo change.
+    else:
+        micro_tempo = 1.0
+    if info.has_audio and stress_level >= 2:
+        operations.append({
+            "category": "audio", "name": "fine_pitch_micro_tempo",
+            "pitch_cents": fine_pitch_cents,
+            "tempo": micro_tempo,
+            "status": "planned" if audio_rubberband_enabled else "pitch_skipped",
+            "reason": None if audio_rubberband_enabled else "rubberband filter unavailable",
+        })
     audio_crusher_enabled = stress_level >= 4 and rng.random() < 0.58
     audio_frequency_shift_enabled = stress_level >= 5 and rng.random() < 0.82
     audio_dynaudnorm_enabled = stress_level >= 3 and rng.random() < 0.72
@@ -944,8 +1009,11 @@ def build_plan(
         audio_volume_db=rng.uniform(-2.2, 2.2),
         audio_highpass_hz=rng.randint(14, 95 if stress_level >= 4 else 55),
         audio_lowpass_hz=rng.randint(11800 if stress_level >= 4 else 14500, 20500),
-        audio_compressor_threshold_db=rng.uniform(-34.0, -10.0),
-        audio_compressor_ratio=rng.uniform(1.12, 3.4 if stress_level >= 5 else 2.25),
+        audio_compressor_threshold_db=max(-50.0, min(-1.0, (info.audio_mean_db or -20.0) - 3.0)),
+        audio_compressor_ratio=rng.uniform(1.2, 1.5),
+        audio_compressor_attack_ms=rng.uniform(50.0, 100.0),
+        audio_compressor_release_ms=rng.uniform(100.0, 300.0),
+        audio_allpass_frequency_hz=rng.randint(100, 1000),
         audio_eq_frequency_hz=rng.choice([120, 180, 240, 320, 480, 3600, 5200, 7200]),
         audio_eq_gain_db=rng.uniform(-3.0, 3.0),
         audio_eq2_frequency_hz=rng.choice([700, 950, 1400, 2200, 4200, 6800, 9200]),
@@ -969,7 +1037,7 @@ def build_plan(
         audio_limiter_level=rng.uniform(0.82, 0.98),
         audio_tremolo_rate_hz=rng.uniform(0.10, 0.55),
         audio_tremolo_depth=0.0 if stress_level < 3 else rng.uniform(0.006, 0.035),
-        audio_noise_color=rng.choice(["white", "pink", "brown"]),
+        audio_noise_color="pink",
         audio_noise_amplitude=audio_noise_amplitude,
         audio_hum_frequency_hz=rng.choice([50, 60, 100, 120]),
         audio_hum_amplitude=audio_hum_amplitude,
@@ -1018,8 +1086,8 @@ def build_plan(
         audio_dynamic_eq_range=rng.uniform(2.0, 9.0),
         audio_dynamic_eq_mode=rng.choice(["cutbelow", "cutabove", "boostbelow", "boostabove"]),
         audio_rubberband_enabled=audio_rubberband_enabled,
-        audio_rubberband_tempo=rng.uniform(0.992, 1.010),
-        audio_rubberband_pitch=rng.uniform(0.982, 1.022),
+        audio_rubberband_tempo=micro_tempo,
+        audio_rubberband_pitch=2 ** (fine_pitch_cents / 1200.0),
         audio_crusher_enabled=audio_crusher_enabled,
         audio_crusher_bits=rng.uniform(7.5 if stress_level >= 6 else 10.5, 15.5),
         audio_crusher_samples=rng.uniform(1.0, 4.8 if stress_level >= 6 else 2.8),
@@ -1045,7 +1113,10 @@ def build_plan(
         x264_profile=rng.choice(["main", "high"]),
         x264_level=rng.choice(["4.0", "4.1", "4.2", "5.0"]),
         video_bitrate=None,
-        audio_bitrate=rng.choice(["96k", "112k", "128k", "160k", "192k"]),
+        audio_bitrate=rng.choice([
+            value for value in ["96k", "112k", "128k", "160k", "192k", "240k", "255k"]
+            if int(value[:-1]) * 1000 != info.audio_bitrate
+        ]),
         audio_dither_method=rng.choice(["triangular", "triangular_hp", "lipshitz", "shibata"]),
         gop=max(24, int(target_fps * rng.uniform(1.7, 3.5))),
         bframes=rng.randint(2, 5),
@@ -1210,6 +1281,9 @@ def video_filter(plan: TransformPlan) -> str:
 
 def audio_filter(plan: TransformPlan) -> str:
     pitch_inverse = 1.0 / max(0.5, min(2.0, plan.audio_pitch_factor))
+    remaining_tempo = plan.speed / (
+        plan.audio_rubberband_tempo if plan.audio_rubberband_enabled else 1.0
+    )
     left_mix = 1.0 - plan.audio_stereo_mix
     cross_mix = plan.audio_stereo_mix
     phase_keep = 1.0 - plan.audio_phase_invert_mix
@@ -1225,7 +1299,8 @@ def audio_filter(plan: TransformPlan) -> str:
             "acompressor="
             f"threshold={plan.audio_compressor_threshold_db:.3f}dB:"
             f"ratio={plan.audio_compressor_ratio:.3f}:"
-            "attack=12:release=120:makeup=1"
+            f"attack={plan.audio_compressor_attack_ms:.3f}:"
+            f"release={plan.audio_compressor_release_ms:.3f}:makeup=1"
         ),
         (
             "compand="
@@ -1241,6 +1316,7 @@ def audio_filter(plan: TransformPlan) -> str:
             f"width_type=o:width=0.9:g={plan.audio_eq2_gain_db:.3f}"
         ),
         *spectral_eq_filters(plan),
+        f"allpass=f={plan.audio_allpass_frequency_hz}:width_type=q:width=1",
         (
             "pan=stereo|"
             f"c0={left_mix:.5f}*c0+{cross_mix:.5f}*c1|"
@@ -1366,7 +1442,7 @@ def audio_filter(plan: TransformPlan) -> str:
     filters.extend(
         [
         f"alimiter=level_in=1:level_out={plan.audio_limiter_level:.5f}:limit=0.98",
-        f"atempo={plan.speed:.8f}",
+        f"atempo={remaining_tempo:.8f}",
         ]
     )
     if plan.audio_echo_delay_ms:
@@ -1394,7 +1470,8 @@ def spectral_eq_filters(plan: TransformPlan) -> list[str]:
         width = float(band.get("width") or 1.0)
         gain_db = float(band.get("gain_db") or 0.0)
         filters.append(
-            f"equalizer=f={frequency_hz}:width_type=o:width={width:.5f}:g={gain_db:.5f}"
+            f"equalizer=f={frequency_hz}:width_type={band.get('width_type', 'o')}:"
+            f"width={width:.5f}:g={gain_db:.5f}"
         )
     return filters
 
@@ -1890,7 +1967,7 @@ def transform_once(
                 "-b:a",
                 plan.audio_bitrate,
                 "-ar",
-                "48000",
+                str(plan.audio_sample_rate),
                 "-ac",
                 "2",
             ]
@@ -2059,6 +2136,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("input", type=Path, help="Input video path")
     parser.add_argument("--output", "-o", type=Path, help="Optional output path")
     parser.add_argument("--seed", type=int, help="Optional seed for reproducibility")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Same-job checkpoint directory")
+    parser.add_argument("--operation-timeout", type=int, default=300)
     parser.add_argument(
         "--level",
         type=int,
@@ -2066,14 +2145,18 @@ def parse_args() -> argparse.Namespace:
         choices=range(0, 7),
         metavar="0-6",
         help=(
-            "Benchmark stress level: 0 identical-style rescue, 1 light, "
-            "4 composed default, 6 strongest detector-agnostic stress."
+            "Parameter severity from 0 (minimal) to 6. Staged mode attempts all "
+            "compatible families and requires meaningful visual/audio changes."
         ),
     )
     return parser.parse_args()
 
 
+
+
 def main() -> int:
+    from staged import atomic_json, run_staged
+
     args = parse_args()
     input_path = args.input.expanduser().resolve()
     if not input_path.exists():
@@ -2081,69 +2164,37 @@ def main() -> int:
         return 2
     require_tool("ffmpeg")
     require_tool("ffprobe")
-
-    seed = int(args.seed if args.seed is not None else time.time_ns() & 0xFFFFFFFF)
-    stress_level = clamp_stress_level(args.level)
-    output_path = (
-        args.output.expanduser().resolve() if args.output else default_output_path(input_path, seed)
+    if args.operation_timeout <= 0:
+        raise ValueError("Operation timeout must be positive")
+    output = (
+        args.output.expanduser().resolve() if args.output else default_output_path(input_path, 0)
     )
-    debug_path = output_path.with_suffix(output_path.suffix + ".debug.json")
-    input_info = inspect_video(input_path)
-    attempts: list[dict[str, Any]] = []
+    if output == input_path:
+        raise ValueError("Output must differ from input to preserve the original checkpoint")
+    checkpoint_dir = args.checkpoint_dir or output.with_suffix(output.suffix + ".checkpoints")
 
-    with tempfile.TemporaryDirectory(prefix="video_robustness_") as tmp:
-        tmpdir = Path(tmp)
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            plan = build_plan(input_info, seed, attempt, stress_level=stress_level)
-            candidate_path = tmpdir / f"candidate_{attempt}.mp4"
-            record: dict[str, Any] = {"attempt": attempt, "plan": asdict(plan)}
-            try:
-                transform_once(input_path, candidate_path, input_info, plan)
-                ok, validation = validate(input_path, candidate_path, input_info, tmpdir)
-                record["validation"] = validation
-                record["ok"] = ok
-                attempts.append(record)
-                if ok:
-                    output_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(candidate_path), output_path)
-                    write_debug(
-                        debug_path,
-                        {
-                            "seed": seed,
-                            "stress_level": stress_level,
-                            "input": str(input_path),
-                            "output": str(output_path),
-                            "selected_attempt": attempt,
-                            "selected_operations": plan.operations,
-                            "attempts": attempts,
-                        },
-                    )
-                    print(output_path)
-                    print(f"debug: {debug_path}")
-                    return 0
-            except subprocess.CalledProcessError as exc:
-                record["ok"] = False
-                record["error"] = exc.stderr[-4000:] if exc.stderr else str(exc)
-                attempts.append(record)
-            except Exception as exc:
-                record["ok"] = False
-                record["error"] = str(exc)
-                attempts.append(record)
+    def interrupted(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt("Transform interrupted; checkpoints retained")
 
-    write_debug(
-        debug_path,
-        {
-            "seed": seed,
-            "stress_level": stress_level,
-            "input": str(input_path),
-            "output": str(output_path),
-            "selected_attempt": None,
-            "attempts": attempts,
-        },
-    )
-    print(f"Failed to produce a valid output after {MAX_ATTEMPTS} attempts", file=sys.stderr)
-    print(f"debug: {debug_path}", file=sys.stderr)
-    return 1
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        return run_staged(
+            sys.modules[__name__], input_path, output,
+            checkpoint_dir,
+            args.seed, clamp_stress_level(args.level), args.operation_timeout,
+        )
+    except KeyboardInterrupt:
+        progress = checkpoint_dir / "progress.json"
+        if progress.exists():
+            report = json.loads(progress.read_text())
+            report["status"] = "interrupted"
+            for op in report["operations"]:
+                if op["status"] == "running":
+                    op["status"] = "interrupted"
+                elif op["status"] == "pending":
+                    op["status"] = "not_attempted"
+            atomic_json(output.with_suffix(output.suffix + ".debug.json"), report)
+        return 130
 
 
 if __name__ == "__main__":
