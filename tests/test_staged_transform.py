@@ -387,10 +387,13 @@ def test_real_staged_media_and_resume(modules, tmp_path, has_audio):
     original, output = tmp_path / "input.mp4", tmp_path / "output.mp4"
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "lavfi", "-i", "testsrc2=s=96x160:r=24:d=1",
+        "-f", "lavfi", "-i",
+        "color=c=0x305060:s=320x568:r=24:d=4,"
+        "drawbox=x=40:y=60:w=140:h=180:color=0x90c080:t=fill,"
+        "drawbox=x=120:y=320:w=100:h=100:color=0xc09070:t=fill",
     ]
     if has_audio:
-        command += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1"]
+        command += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4"]
     command += ["-c:v", "libx264", "-c:a", "aac", "-shortest", str(original)]
     subprocess.run(command, check=True, capture_output=True, timeout=30)
     assert staged.run_staged(core, original, output, tmp_path / "cp", 42, 2, 30) == 0
@@ -398,4 +401,23 @@ def test_real_staged_media_and_resume(modules, tmp_path, has_audio):
     assert report["meaningful_visual"]
     assert report["meaningful_audio"] == has_audio
     assert report["operations"][-1]["status"] == "applied"
+    assert all(op["validation"]["ssim"] >= 0.68 for op in report["operations"]
+               if op["status"] == "applied")
     assert staged.run_staged(core, original, output, tmp_path / "cp", 42, 2, 30) == 0
+
+
+def test_real_media_quality_rejection_is_not_bypassed(modules, tmp_path):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg required")
+    core, staged = modules
+    original, candidate = tmp_path / "original.mp4", tmp_path / "candidate.mp4"
+    for path, color in ((original, "0x90c080"), (candidate, "black")):
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", f"color=c={color}:s=320x568:r=24:d=1",
+            "-c:v", "libx264", str(path),
+        ], check=True, capture_output=True, timeout=30)
+    info = core.VideoInfo(1, 320, 568, 24, False, "h264", None)
+    with pytest.raises(ValueError, match="Cumulative visual similarity failed"):
+        staged.validate_candidate(original, original, candidate, staged.Commands(30),
+                                  info, 1.0, "visual")

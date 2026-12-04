@@ -1329,7 +1329,7 @@ def audio_filter(plan: TransformPlan) -> str:
         ),
         (
             f"afftdn=nr={plan.audio_fft_noise_reduction:.5f}:"
-            f"nf={plan.audio_fft_noise_floor:.5f}:tn=1:gs=6"
+            f"nf={plan.audio_fft_noise_floor:.5f}:tn=1"
         ),
         (
             f"aphaseshift=shift={plan.audio_phase_shift:.5f}:"

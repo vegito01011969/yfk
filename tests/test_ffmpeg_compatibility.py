@@ -137,6 +137,7 @@ def test_summary_reads_actual_render_metadata(tmp_path, monkeypatch, source):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "pipeline_summary.md"))
     run = tmp_path / "workdir" / "runs" / "test"
     (run / "publish").mkdir(parents=True)
     context = {"run_id": "test", "render": None}
